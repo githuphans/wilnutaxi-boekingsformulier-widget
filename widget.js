@@ -1414,7 +1414,18 @@
     // Eindhoven Airport?"). Roept zelf render() aan zodra het antwoord
     // binnen is (dit gebeurt na een netwerk-rondje, dus nooit synchroon
     // binnen de aanroepende render-cyclus).
-    async function resolveAddressZoneAndPoiMatch(field) {
+    // 30 november 2026: houdt bij welke aanroep er voor dit veld nog loopt (`field.resolving`), zodat
+    // "Verder" kan wachten op het antwoord. Zonder dat kon een klant die snel doorklikte (of een trage
+    // verbinding) voorbij de vraag "Bedoelt u ...?" komen, omdat die er dan nog niet was.
+    function resolveAddressZoneAndPoiMatch(field) {
+      const promise = resolveAddressZoneAndPoiMatchNow(field).finally(() => {
+        if (field.resolving === promise) field.resolving = null;
+      });
+      field.resolving = promise;
+      return promise;
+    }
+
+    async function resolveAddressZoneAndPoiMatchNow(field) {
       if (field.poiId) return; // kent al zijn eigen, beheerde zone.
       const address = field.text.trim();
       if (!address) return;
@@ -3331,7 +3342,19 @@
           class: "wnt-button wnt-button-primary",
           text: state.hasBaggage === false ? (state.submitting ? t("Bezig…", "Please wait…") : t("Bekijk prijzen", "View prices")) : t("Verder naar bagage", "Continue to luggage"),
           disabled: state.submitting ? "" : undefined,
-          onclick: () => {
+          onclick: async () => {
+            // Loopt de controle van een gekozen adres nog (resolve-address)? Wacht dan even, maximaal 5
+            // seconden, zodat de vraag "Bedoelt u ...?" er zeker is voordat we verder gaan.
+            const waiting = [state.origin, state.destination].filter((f) => f.confirmed && f.resolving).map((f) => f.resolving);
+            if (waiting.length) {
+              if (state.verifyingRide) return; // tweede tik tijdens het wachten: negeren
+              state.verifyingRide = true;
+              try {
+                await Promise.race([Promise.allSettled(waiting), new Promise((resolve) => setTimeout(resolve, 5000))]);
+              } finally {
+                state.verifyingRide = false;
+              }
+            }
             // Alle problemen tegelijk tonen, elk bij het eigen veld (14 oktober 2026).
             const errors = [];
             if (!state.origin.text.trim()) {

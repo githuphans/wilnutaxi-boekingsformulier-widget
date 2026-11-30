@@ -1020,14 +1020,30 @@
       return inset;
     }
 
-    function revealPicker(panel) {
-      const r = panel.getBoundingClientRect();
-      const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+    // Zichtbaar deel van het scherm, rekening houdend met het schermtoetsenbord: de visualViewport
+    // wordt kleiner zodra het toetsenbord open is (iPhone en Android), en kan ook verschoven zijn.
+    function visibleBand() {
+      const vv = window.visualViewport;
+      const top = vv ? vv.offsetTop : 0;
+      const height = (vv && vv.height) || window.innerHeight;
+      return { top, bottom: top + height };
+    }
+
+    // Schuift de pagina zo dat het blok van `topEl` tot en met `bottomEl` in beeld is, of in elk
+    // geval de bovenkant (`topEl`) als het niet past. Houdt rekening met toetsenbord en een vaste
+    // menubalk. Doet niets als het blok al goed in beeld is.
+    function revealBox(topEl, bottomEl) {
+      if (!topEl || !topEl.isConnected) return;
+      const a = topEl.getBoundingClientRect();
+      const b = (bottomEl && bottomEl.isConnected ? bottomEl : topEl).getBoundingClientRect();
+      if (!a.height && !b.height) return;
+      const band = visibleBand();
       const margin = 12;
-      const topLimit = topObstruction() + margin;
+      const topLimit = Math.max(band.top, topObstruction()) + margin;
+      const bottomLimit = band.bottom - margin;
       let dy = 0;
-      if (r.bottom > vh - margin) dy = r.bottom - (vh - margin);
-      if (r.top - dy < topLimit) dy = r.top - topLimit;
+      if (b.bottom > bottomLimit) dy = b.bottom - bottomLimit;
+      if (a.top - dy < topLimit) dy = a.top - topLimit;
       if (Math.abs(dy) > 1) {
         try {
           window.scrollBy({ top: dy, behavior: "smooth" });
@@ -1035,6 +1051,29 @@
           window.scrollBy(0, dy);
         }
       }
+    }
+
+    function revealPicker(panel) {
+      revealBox(panel, panel);
+    }
+
+    // Open suggestielijst of "Bedoelt u ...?"-vraag van het veld waar de klant mee bezig is, in beeld
+    // houden wanneer het toetsenbord opkomt of verdwijnt (30 november 2026, To do B).
+    let viewportListenerBound = false;
+    function bindViewportListener() {
+      if (viewportListenerBound || !window.visualViewport) return;
+      viewportListenerBound = true;
+      let timer = null;
+      window.visualViewport.addEventListener("resize", () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          const active = document.activeElement;
+          const wrapper = active && active.closest ? active.closest(".wnt-address-field") : null;
+          if (!wrapper) return;
+          const below = wrapper.querySelector(".wnt-suggestions:not([hidden])") || wrapper.querySelector(".wnt-poi-confirm:not([hidden])");
+          if (below) revealBox(active, below);
+        }, 150);
+      });
     }
 
     function focusPicker(key) {
@@ -1315,7 +1354,8 @@
           if (group.some((word) => word.includes(needle))) variants.push(...group);
         });
       }
-      const haystack = `${poi.name} ${poi.category || ""}`.toLowerCase();
+      // Ook de zoekwoorden van de locatie (bv. "Amsterdam Airport Schiphol"), 30 november 2026.
+      const haystack = `${poi.name} ${poi.category || ""} ${(poi.keywords || []).join(" ")}`.toLowerCase();
       return variants.some((v) => haystack.includes(v));
     }
 
@@ -1390,6 +1430,8 @@
         if (field.text.trim() !== address) return;
         field.zone = data.zone || null;
         field.poiConfirmPending = data.poiMatch || null;
+        // De vraag verschijnt pas na dit netwerk-rondje; zorg dat de klant hem ziet (To do C).
+        field.poiConfirmReveal = !!data.poiMatch;
       } catch (err) {
         // Verrijking, geen harde vereiste (zelfde aanpak als
         // fetchAddressSuggestionsNow hierboven) — bij een storing blijft de
@@ -2634,6 +2676,15 @@
         }
 
         suggestions.hidden = !hasContent;
+        // 30 november 2026 (To do B): de lijst staat onder het veld; met het schermtoetsenbord open of
+        // een laag venster kan hij buiten beeld vallen. Schuif de pagina zo dat veld en lijst zichtbaar zijn.
+        if (hasContent) {
+          bindViewportListener();
+          requestAnimationFrame(() => {
+            const wrap = suggestions.closest(".wnt-address-field");
+            revealBox(wrap ? wrap.querySelector("input[type=text]") : suggestions, suggestions);
+          });
+        }
       }
 
       function refreshSuggestions(query) {
@@ -2746,6 +2797,21 @@
             }),
           ])
         );
+        // 30 november 2026 (To do C): de vraag moet beantwoord worden voordat de klant verder kan;
+        // bij "Verder" komt hier de melding te staan.
+        const needsAnswer = fieldErrorNode(`${fieldKey}Confirm`);
+        poiConfirm.classList.toggle("wnt-poi-confirm-needs-answer", !!needsAnswer);
+        if (needsAnswer) poiConfirm.appendChild(needsAnswer);
+        // Net verschenen (na het netwerk-rondje van resolve-address): zorg dat de klant hem ziet,
+        // ook met toetsenbord of een laag venster.
+        if (field.poiConfirmReveal) {
+          field.poiConfirmReveal = false;
+          bindViewportListener();
+          requestAnimationFrame(() => {
+            const wrap = poiConfirm.closest(".wnt-address-field");
+            revealBox(wrap ? wrap.querySelector("input[type=text]") : poiConfirm, poiConfirm);
+          });
+        }
         poiConfirm.hidden = false;
       }
       updatePoiConfirm();
@@ -3281,6 +3347,18 @@
             } else if (!isFieldConfirmed(state.destination)) {
               errors.push(["destination", numberErrorFor(state.destination) || t("Deze bestemming herkennen we niet. Typ hem opnieuw en kies een adres uit de lijst die verschijnt.", "We do not recognise this destination. Type it again and choose an address from the list that appears.")]);
             }
+            // 30 november 2026 (To do C): de vraag "Bedoelt u ...?" bij het ophaal- of bestemmingsadres moet
+            // beantwoord zijn (Ja of Nee). Anders ging een klant zonder het te merken door met een gewoon adres
+            // en kreeg hij de meterprijs in plaats van het vaste tarief.
+            [["origin", state.origin], ["destination", state.destination]].forEach(([key, f]) => {
+              if (f.poiConfirmPending && !f.poiId) {
+                errors.push([
+                  `${key}Confirm`,
+                  t("Beantwoord eerst deze vraag: kies Ja of Nee.", "Please answer this question first: choose Yes or No."),
+                  () => !!f.poiConfirmPending && !f.poiId,
+                ]);
+              }
+            });
             // Tussenstop (5 november 2026): een geopende tussenstop moet een herkend adres hebben.
             // De vraag "ook op de terugrit?" moet beantwoord zijn, anders blijft de stop stilzwijgend weg.
             if (stopoverEnabled() && state.roundTrip && stopActive() && !state.returnStopOpen && !state.returnStopDeclined) {

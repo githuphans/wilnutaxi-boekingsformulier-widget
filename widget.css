@@ -1351,6 +1351,28 @@
   cursor: pointer;
 }
 
+/* 20 december 2026: in de minutenstap staat de gekozen tijd al in het veld; "Klaar" is dan de hoofdactie. */
+.wnt-widget.wnt-widget .wnt-dtp-close.wnt-dtp-done,
+.wnt-widget.wnt-widget .wnt-dtp-close.wnt-dtp-done:hover,
+.wnt-widget.wnt-widget .wnt-dtp-close.wnt-dtp-done:focus,
+.wnt-widget.wnt-widget .wnt-dtp-close.wnt-dtp-done:active {
+  width: 100%;
+  margin: 0.8rem 0 0;
+  padding: 0.7em 1em;
+  border: 1px solid transparent;
+  border-radius: var(--wnt-radius);
+  background: var(--wnt-accent);
+  color: var(--wnt-accent-contrast);
+  font-size: 1em;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.wnt-widget.wnt-widget .wnt-dtp-close.wnt-dtp-done:hover,
+.wnt-widget.wnt-widget .wnt-dtp-close.wnt-dtp-done:focus-visible {
+  filter: brightness(0.92);
+}
+
 /* 30 november 2026 (To do C): de vraag "Bedoelt u ...?" is nog niet beantwoord bij "Verder". */
 .wnt-poi-confirm-needs-answer {
   border-color: var(--wnt-error, #b3261e);

@@ -1252,6 +1252,17 @@
                 onclick: () => {
                   p.hour = h;
                   p.stage = "minute";
+                  // Een uur kiezen zet meteen een geldige tijd (normaal :00), zodat er nooit een halve keuze
+                  // overblijft als de klant het paneel sluit zonder minuten te kiezen (20 december 2026).
+                  const firstMinute = PICKER_MINUTES.find((m) => !slotDisabled(p.ymd, h, m));
+                  if (firstMinute !== undefined) {
+                    const slot = pickerSlot(p.ymd, h, firstMinute);
+                    current = slot;
+                    draw(); // veld en minutenstap tonen meteen de gekozen tijd
+                    onPick(slot); // het paneel blijft open op de minutenstap
+                    focusPicker(key);
+                    return;
+                  }
                   draw();
                   focusPicker(key);
                 },
@@ -1259,7 +1270,12 @@
             );
           }
         } else {
-          hint = t("Kies de minuten", "Choose the minutes");
+          hint = current && sameDay(current, p.ymd) && nlClockParts(current).hour === p.hour
+            ? t(
+                `Gekozen: ${formatDateTime(current)}. Klopt dat? Tik op Klaar, of kies hieronder andere minuten.`,
+                `Selected: ${formatDateTime(current)}. Is that right? Tap Done, or choose different minutes below.`
+              )
+            : t("Kies de minuten", "Choose the minutes");
           head.appendChild(el("span", { class: "wnt-dtp-nav wnt-dtp-nav-blank", "aria-hidden": "true" }));
           head.appendChild(
             el("button", {
@@ -1306,13 +1322,13 @@
         node.appendChild(
           el("button", {
             type: "button",
-            class: "wnt-dtp-close",
+            class: "wnt-dtp-close" + (p.stage === "minute" ? " wnt-dtp-done" : ""),
             onclick: () => {
               state.picker = null;
               draw();
               fieldNode.focus();
             },
-            text: t("Sluiten", "Close"),
+            text: p.stage === "minute" ? t("Klaar", "Done") : t("Sluiten", "Close"),
           })
         );
         return node;
@@ -3187,10 +3203,17 @@
             returnDateHint.textContent = t(`Gekozen: ${formatDateTime(state.returnDateTime)}`, `Chosen: ${formatDateTime(state.returnDateTime)}`);
             // Andere terugritdag/-tijd: de vluchtopzoeking en de landingscontrole
             // gelden per datum en ophaaltijd.
-            scheduleFlightRefresh(() => {
+            // Staat de kiezer nog open (een uur kiezen zet al een tijd, 20 december 2026), dan wachten we met
+            // het opnieuw tekenen tot hij dicht is, anders verdwijnt het vakje waar de klant net op tikt.
+            const refreshAfterPick = () => {
+              if (state.picker) {
+                scheduleFlightRefresh(refreshAfterPick);
+                return;
+              }
               render();
               if (isReturnAirportPickup() && state.returnFlightNumber.trim()) lookupFlightInfo("return");
-            });
+            };
+            scheduleFlightRefresh(refreshAfterPick);
           },
         });
         returnDateField.appendChild(returnPicker);

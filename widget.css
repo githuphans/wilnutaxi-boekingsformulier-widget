@@ -1378,3 +1378,61 @@
   border-color: var(--wnt-error, #b3261e);
   box-shadow: 0 0 0 1px var(--wnt-error, #b3261e);
 }
+
+/* Spoedrit online (23 december 2026): binnen 2 uur, chauffeur via de dispatch. */
+.wnt-spoed-entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 16px;
+  font-size: 0.95em;
+}
+.wnt-spoed-panel {
+  border: 2px solid var(--wnt-accent, #f3cb33);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.wnt-spoed-panel .wnt-radio-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+}
+.wnt-spoed-slot {
+  padding: 4px 6px;
+  font: inherit;
+}
+.wnt-spoed-ok {
+  color: var(--wnt-success, #166534);
+  font-weight: 600;
+}
+.wnt-spoed-bar {
+  height: 10px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.1);
+  overflow: hidden;
+  margin: 12px 0;
+}
+.wnt-spoed-bar-fill {
+  height: 100%;
+  background: var(--wnt-accent, #f3cb33);
+  transition: width 1.8s linear;
+}
+@media (prefers-reduced-motion: reduce) {
+  .wnt-spoed-bar-fill {
+    transition: none;
+  }
+}
+.wnt-spoed-time {
+  font-size: 1.3em;
+  margin: 8px 0;
+}
+.wnt-spoed-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  margin-top: 12px;
+  max-width: 420px;
+}

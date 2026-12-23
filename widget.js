@@ -729,6 +729,11 @@
       submitting: false,
       // Terugkeer van de betaalpagina (online betalen), zie startPaymentReturn.
       payment: null,
+      // Spoedrit online (23 december 2026): rit binnen 2 uur, de chauffeur wordt via de dispatch gezocht.
+      // offered: tonen we de keuze (alleen als spoed aan staat en er nu iemand is, GET /api/spoed/aan);
+      // mode: null | "asap" | "tijd"; check: null | "busy" | "ok" | "nee" (POST /api/spoed/check);
+      // id/token/view: de lopende aanvraag (POST /api/spoed/start, GET /api/spoed/:id).
+      spoed: { offered: false, offeredAt: 0, mode: null, slot: "", check: null, checkKey: "", checkMsg: "", id: null, token: null, view: null, error: null, busy: false, requested: null, totalEuro: null },
     };
 
     function findPoiById(id) {
@@ -973,6 +978,9 @@
     // voorsprongstijd (+ marge)" op het moment van bevragen, nooit een
     // verouderd, bij het laden van de widget bevroren moment.
     function getEffectiveDateTime() {
+      // Spoedrit: zo snel mogelijk (voor de prijs nu + 20 min; de echte tijd komt van de chauffeur) of een tijd binnen 2 uur.
+      if (state.spoed && state.spoed.mode === "asap") return new Date(Date.now() + 20 * 60 * 1000);
+      if (state.spoed && state.spoed.mode === "tijd" && state.spoed.slot) return new Date(state.spoed.slot);
       if (state.dateTimeTouched && state.dateTime) return state.dateTime;
       return ceilToFiveMinutes(new Date(Date.now() + (getDefaultLeadMinutes() + widgetSafetyBufferMinutes) * 60 * 1000));
     }
@@ -2032,8 +2040,10 @@
         originAddress: state.origin.text,
         destinationAddress: state.destination.text,
         ...(stopActive() ? stopBody(state.stop) : {}),
-        discountCode: sentDiscountCode || undefined,
-        returnTrip: returnTripBody(false),
+        discountCode: spoedActive() ? undefined : sentDiscountCode || undefined,
+        returnTrip: spoedActive() ? undefined : returnTripBody(false),
+        // Spoedrit online: prijs zonder spoedtoeslag, binnen 2 uur toegestaan.
+        spoed: spoedActive() ? true : undefined,
         sessionId: state.sessionId,
         // 18 november 2026: de bron (data-origin) ook bij prijsaanvragen, voor de statistieken in /admin.
         origin: bookingOrigin || undefined,
@@ -2168,11 +2178,8 @@
       if (keepPolling && !p.gaveUp) setTimeout(pollPaymentStatus, 2500);
     }
 
-    async function submitBooking() {
-      state.submitting = true;
-      state.bookError = null;
-      render();
-
+    // De gegevens van de boeking zoals /api/book (en /api/spoed/start) ze verwachten.
+    function buildBookingBody() {
       const meta = determineRideMeta();
       const noteParts = [];
       if (isAirportPickup()) {
@@ -2197,7 +2204,7 @@
       }
       if (state.note) noteParts.push(state.note);
 
-      const body = {
+      return {
         vehicleId: state.selectedVehicleId,
         passengerCount: totalPassengerCount(),
         childCount: state.childCount,
@@ -2241,6 +2248,14 @@
         bookingOrigin: bookingOrigin || undefined,
         internalKey: internalKey || undefined,
       };
+    }
+
+    async function submitBooking() {
+      state.submitting = true;
+      state.bookError = null;
+      render();
+
+      const body = buildBookingBody();
 
       try {
         const response = await fetch(`${apiBase}/api/book`, {
@@ -2287,6 +2302,344 @@
 
       state.submitting = false;
       render();
+    }
+
+
+    // ---- Spoedrit online (23 december 2026) ----
+    // Binnen 2 uur een taxi: het formulier vraagt de dispatch om een chauffeur. De klant ziet de
+    // ophaaltijd en betaalt pas als een chauffeur ja heeft gezegd (bij twijfel nee: geen rit
+    // aannemen en daarna terugstorten). De keuze staat er alleen als er nu iemand beschikbaar is.
+    function spoedActive() {
+      return !!(state.spoed && state.spoed.mode);
+    }
+
+    async function refreshSpoedOffered() {
+      if (Date.now() - state.spoed.offeredAt < 60 * 1000) return;
+      state.spoed.offeredAt = Date.now();
+      try {
+        const response = await fetch(`${apiBase}/api/spoed/aan`, { cache: "no-store" });
+        const data = response.ok ? await response.json() : null;
+        const offered = !!(data && data.aan);
+        if (offered !== state.spoed.offered) {
+          state.spoed.offered = offered;
+          if (state.step === "ride") render();
+        }
+      } catch (err) {
+        /* geen spoed aanbieden */
+      }
+    }
+
+    // Tijden binnen 2 uur, per kwartier, vanaf over een half uur.
+    function spoedSlots() {
+      const out = [];
+      const first = Math.ceil((Date.now() + 30 * 60 * 1000) / (15 * 60 * 1000)) * 15 * 60 * 1000;
+      for (let ms = first; ms <= Date.now() + 120 * 60 * 1000; ms += 15 * 60 * 1000) {
+        const d = new Date(ms);
+        out.push({ value: d.toISOString(), label: formatClock(d.toISOString()) });
+      }
+      return out;
+    }
+
+    function setSpoedMode(mode) {
+      state.spoed.mode = mode;
+      state.spoed.check = null;
+      state.spoed.checkMsg = "";
+      if (mode === "tijd") {
+        const slots = spoedSlots();
+        if (!slots.some((x) => x.value === state.spoed.slot)) state.spoed.slot = slots.length ? slots[0].value : "";
+      }
+      if (mode) {
+        state.roundTrip = false;
+        state.discountCode = "";
+        state.discountApplied = null;
+      }
+      delete state.fieldErrors.dateTime;
+      delete state.fieldErrors.spoed;
+      render();
+    }
+
+    function spoedCheckKey() {
+      return [state.origin.text, state.destination.text, state.spoed.mode, state.spoed.slot, totalPassengerCount()].join("|");
+    }
+
+    async function runSpoedCheck() {
+      if (!spoedActive() || state.spoed.check === "busy") return;
+      if (!isFieldConfirmed(state.origin) || !isFieldConfirmed(state.destination)) return;
+      const key = spoedCheckKey();
+      state.spoed.check = "busy";
+      state.spoed.checkKey = key;
+      render();
+      let result = "nee";
+      let message = "";
+      try {
+        const response = await fetch(`${apiBase}/api/spoed/check`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            originAddress: state.origin.text,
+            destinationAddress: state.destination.text,
+            originZone: resolveZone(state.origin) || undefined,
+            destinationZone: resolveZone(state.destination) || undefined,
+            passengerCount: totalPassengerCount(),
+            asap: state.spoed.mode === "asap",
+            dateTime: getEffectiveDateTime().toISOString(),
+          }),
+        });
+        const data = await response.json().catch(() => null);
+        if (data && data.beschikbaar) result = "ok";
+        else message = (data && (data.bericht || data.error)) || "";
+      } catch (err) {
+        message = "";
+      }
+      // Ondertussen iets veranderd? Dan geldt deze uitkomst niet.
+      if (state.spoed.checkKey !== key || !spoedActive()) {
+        state.spoed.check = null;
+      } else {
+        state.spoed.check = result;
+        state.spoed.checkMsg =
+          tm(message) ||
+          t(
+            "Op dit moment kunnen we geen rit binnen 2 uur aannemen. Kies een later tijdstip, of bel ons tijdens openingstijden.",
+            "Right now we cannot accept a trip within 2 hours. Please choose a later time, or call us during office hours."
+          );
+      }
+      render();
+    }
+
+    function renderSpoedEntry() {
+      return el("div", { class: "wnt-spoed-entry" }, [
+        el("span", { text: t("Binnen 2 uur een taxi nodig? ", "Need a taxi within 2 hours? ") }),
+        el("button", {
+          type: "button",
+          class: "wnt-button wnt-button-secondary wnt-spoed-entry-button",
+          text: t("Zo snel mogelijk boeken", "Book as soon as possible"),
+          onclick: () => setSpoedMode("asap"),
+        }),
+      ]);
+    }
+
+    function renderSpoedPanel() {
+      const box = el("div", { class: "wnt-field wnt-spoed-panel" });
+      box.appendChild(el("label", { text: t("Wanneer wilt u opgehaald worden?", "When do you want to be picked up?") }));
+      const choice = (mode, labelNodes) =>
+        el("label", { class: "wnt-radio-label" }, [
+          el("input", {
+            type: "radio",
+            name: "wnt-spoed-mode",
+            checked: state.spoed.mode === mode ? "" : undefined,
+            onchange: () => setSpoedMode(mode),
+          }),
+          ...labelNodes,
+        ]);
+      box.appendChild(choice("asap", [el("span", { text: t("Zo snel mogelijk", "As soon as possible") })]));
+      const slots = spoedSlots();
+      if (slots.length) {
+        box.appendChild(
+          choice("tijd", [
+            el("span", { text: t("Om ", "At ") }),
+            el(
+              "select",
+              {
+                class: "wnt-spoed-slot",
+                "aria-label": t("Ophaaltijd binnen 2 uur", "Pickup time within 2 hours"),
+                onchange: (e) => {
+                  state.spoed.slot = e.target.value;
+                  setSpoedMode("tijd");
+                },
+              },
+              slots.map((x) => el("option", { value: x.value, selected: x.value === state.spoed.slot ? "" : undefined, text: x.label }))
+            ),
+          ])
+        );
+      }
+      const both = isFieldConfirmed(state.origin) && isFieldConfirmed(state.destination);
+      if (!both) {
+        box.appendChild(el("p", { class: "wnt-hint", text: t("Vul eerst het ophaaladres en de bestemming in; dan kijken we of er nu een taxi in de buurt is.", "First fill in the pickup address and destination; then we will check whether a taxi is nearby right now.") }));
+      } else if (state.spoed.check === "busy") {
+        box.appendChild(el("p", { class: "wnt-hint", text: t("We kijken of er nu een taxi in de buurt is…", "Checking whether a taxi is nearby right now…") }));
+      } else if (state.spoed.check === "ok") {
+        box.appendChild(
+          el("p", { class: "wnt-spoed-ok", text: t("Er is nu een taxi in de buurt. U ziet de ophaaltijd en betaalt pas als de chauffeur ja heeft gezegd.", "There is a taxi nearby right now. You will see the pickup time and only pay once the driver has said yes.") })
+        );
+      } else if (state.spoed.check === "nee") {
+        box.appendChild(el("p", { class: "wnt-warning", text: state.spoed.checkMsg }));
+      }
+      if (both && (state.spoed.check === null || state.spoed.checkKey !== spoedCheckKey()) && state.spoed.check !== "busy") {
+        setTimeout(runSpoedCheck, 0);
+      }
+      box.appendChild(
+        el("button", {
+          type: "button",
+          class: "wnt-link-button",
+          text: t("Toch een later tijdstip kiezen", "Choose a later time instead"),
+          onclick: () => setSpoedMode(null),
+        })
+      );
+      return box;
+    }
+
+    async function startSpoed() {
+      state.submitting = true;
+      state.bookError = null;
+      render();
+      const body = { ...buildBookingBody(), asap: state.spoed.mode === "asap" };
+      delete body.returnTrip;
+      delete body.discountCode;
+      try {
+        const response = await fetch(`${apiBase}/api/spoed/start`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data || !data.spoedId) {
+          state.bookError = (data && tm(data.error)) || t("Er ging iets mis bij het zoeken naar een chauffeur. Probeer het opnieuw of bel ons.", "Something went wrong while looking for a driver. Please try again or call us.");
+        } else {
+          state.spoed.id = data.spoedId;
+          state.spoed.token = data.token;
+          state.spoed.view = data;
+          state.spoed.error = null;
+          state.spoed.totalEuro = data.totalEuro;
+          state.spoed.requested = state.spoed.mode === "tijd" ? state.spoed.slot : null;
+          state.step = "spoed";
+          state.submitting = false;
+          render();
+          setTimeout(pollSpoed, 2000);
+          return;
+        }
+      } catch (err) {
+        state.bookError = t("Kon geen verbinding maken. Probeer het opnieuw.", "Could not connect. Please try again.");
+      }
+      state.submitting = false;
+      render();
+    }
+
+    async function pollSpoed() {
+      if (state.step !== "spoed" || !state.spoed.id) return;
+      try {
+        const response = await fetch(`${apiBase}/api/spoed/${encodeURIComponent(state.spoed.id)}?token=${encodeURIComponent(state.spoed.token)}`, { cache: "no-store" });
+        const data = await response.json().catch(() => null);
+        if (data && data.state) {
+          state.spoed.view = data;
+          state.spoed.error = null;
+        }
+      } catch (err) {
+        state.spoed.error = t("Even geen verbinding; we proberen het opnieuw…", "No connection for a moment; trying again…");
+      }
+      if (state.step !== "spoed") return;
+      if (!state.spoed.busy) render();
+      const st = state.spoed.view && state.spoed.view.state;
+      if (st === "zoeken" || st === "gevonden" || st === "betalen") setTimeout(pollSpoed, 2000);
+    }
+
+    async function spoedAction(kind) {
+      if (state.spoed.busy) return;
+      state.spoed.busy = true;
+      state.spoed.error = null;
+      render();
+      try {
+        const response = await fetch(`${apiBase}/api/spoed/${encodeURIComponent(state.spoed.id)}/${kind}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: state.spoed.token }),
+        });
+        const data = await response.json().catch(() => null);
+        if (kind === "akkoord" && response.ok && data && data.paymentUrl) {
+          state.step = "redirecting";
+          render();
+          window.location.href = data.paymentUrl;
+          return;
+        }
+        if (!response.ok) {
+          state.spoed.error = (data && tm(data.error)) || t("Dat lukte niet. Probeer het opnieuw of bel ons.", "That did not work. Please try again or call us.");
+        } else if (data && data.state) {
+          state.spoed.view = data;
+        }
+      } catch (err) {
+        state.spoed.error = t("Kon geen verbinding maken. Probeer het opnieuw.", "Could not connect. Please try again.");
+      }
+      state.spoed.busy = false;
+      render();
+    }
+
+    function secondsLeft(iso) {
+      return iso ? Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000)) : 0;
+    }
+    function mmss(sec) {
+      return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+    }
+
+    function renderSpoedStep() {
+      const container = el("div", { class: "wnt-step wnt-spoed-step" });
+      const v = state.spoed.view || { state: "zoeken" };
+      const busy = state.spoed.busy;
+      const restart = () => {
+        state.spoed.id = null;
+        state.spoed.token = null;
+        state.spoed.view = null;
+        state.spoed.mode = null;
+        state.spoed.check = null;
+        state.step = "ride";
+        render();
+      };
+      if (v.state === "zoeken") {
+        container.appendChild(el("h2", { text: t("We zoeken een chauffeur voor u…", "We are looking for a driver for you…") }));
+        const total = 180;
+        const left = Math.min(total, secondsLeft(v.zoekenTot));
+        const bar = el("div", { class: "wnt-spoed-bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(total), "aria-valuenow": String(total - left) }, [
+          el("div", { class: "wnt-spoed-bar-fill", style: `width:${Math.round(((total - left) / total) * 100)}%` }),
+        ]);
+        container.appendChild(bar);
+        container.appendChild(el("p", { class: "wnt-hint", text: t("Dit duurt meestal minder dan een minuut, hooguit 3 minuten. U betaalt pas als een chauffeur ja heeft gezegd.", "This usually takes less than a minute, at most 3 minutes. You only pay once a driver has said yes.") }));
+        container.appendChild(
+          el("div", { class: "wnt-row wnt-button-row" }, [
+            el("button", { type: "button", class: "wnt-button wnt-button-secondary", text: t("Stoppen", "Stop"), disabled: busy ? "" : undefined, onclick: () => spoedAction("annuleren") }),
+          ])
+        );
+      } else if (v.state === "gevonden") {
+        container.appendChild(el("h2", { text: t("Er is een chauffeur gevonden", "A driver has been found") }));
+        container.appendChild(
+          el("p", { class: "wnt-spoed-time" }, [
+            t("Uw taxi kan er zijn om ", "Your taxi can be there at "),
+            el("strong", { text: formatClock(v.ophaaltijd) }),
+          ])
+        );
+        if (state.spoed.requested && Date.parse(v.ophaaltijd) > Date.parse(state.spoed.requested) + 60 * 1000) {
+          container.appendChild(el("p", { class: "wnt-warning", text: t(`Dat is later dan u vroeg (${formatClock(state.spoed.requested)}).`, `That is later than you asked (${formatClock(state.spoed.requested)}).`) }));
+        }
+        container.appendChild(el("p", { class: "wnt-hint", text: t(`Nog ${mmss(secondsLeft(v.akkoordTot))} om te kiezen.`, `${mmss(secondsLeft(v.akkoordTot))} left to choose.`) }));
+        container.appendChild(
+          el("p", { class: "wnt-hint", text: t("Na het betalen ligt de rit vast. Een spoedrit annuleren is daarna niet kosteloos.", "After payment the trip is fixed. Cancelling an urgent trip after that is not free of charge.") })
+        );
+        const price = state.spoed.totalEuro != null ? ` ${euro(state.spoed.totalEuro)}` : "";
+        container.appendChild(
+          el("div", { class: "wnt-spoed-actions" }, [
+            el("button", { type: "button", class: "wnt-button wnt-button-primary", text: busy ? t("Bezig…", "Please wait…") : t(`Akkoord, betalen${price}`, `Agree, pay${price}`), disabled: busy ? "" : undefined, onclick: () => spoedAction("akkoord") }),
+            el("button", { type: "button", class: "wnt-button wnt-button-secondary", text: t("Zoek een andere chauffeur", "Find another driver"), disabled: busy ? "" : undefined, onclick: () => spoedAction("andere") }),
+            el("button", { type: "button", class: "wnt-link-button", text: t("Nee, toch niet", "No, thank you"), disabled: busy ? "" : undefined, onclick: () => spoedAction("annuleren") }),
+          ])
+        );
+      } else if (v.state === "betalen") {
+        container.appendChild(el("h2", { text: t("Nog even betalen", "Almost done: payment") }));
+        container.appendChild(el("p", { class: "wnt-spoed-time" }, [t("Ophalen om ", "Pickup at "), el("strong", { text: formatClock(v.ophaaltijd) })]));
+        container.appendChild(el("p", { class: "wnt-hint", text: t(`Betaal binnen ${mmss(secondsLeft(v.betalenTot))}; daarna vervalt de aanvraag.`, `Please pay within ${mmss(secondsLeft(v.betalenTot))}; after that the request expires.`) }));
+        if (v.paymentUrl) {
+          container.appendChild(el("div", { class: "wnt-row wnt-button-row" }, [el("a", { class: "wnt-button wnt-button-primary", href: v.paymentUrl, text: t("Naar betalen", "Go to payment") })]));
+        }
+      } else if (v.state === "geboekt") {
+        container.appendChild(el("h2", { text: t("Uw rit is geboekt", "Your trip is booked") }));
+        container.appendChild(el("p", { text: t("U ontvangt de bevestiging per e-mail.", "You will receive the confirmation by email.") }));
+      } else {
+        container.appendChild(el("h2", { text: t("Geen spoedrit", "No urgent trip") }));
+        container.appendChild(el("p", { class: "wnt-warning", text: tm(v.bericht) || t("Er is op dit moment helaas geen taxi beschikbaar.", "Unfortunately no taxi is available right now.") }));
+        container.appendChild(
+          el("div", { class: "wnt-row wnt-button-row" }, [
+            el("button", { type: "button", class: "wnt-button wnt-button-primary", text: t("Een later tijdstip kiezen", "Choose a later time"), onclick: restart }),
+          ])
+        );
+      }
+      if (state.spoed.error) container.appendChild(el("p", { class: "wnt-error", text: state.spoed.error }));
+      return container;
     }
 
     // ---- Rendering ----
@@ -2362,6 +2715,7 @@
 
     // Eerste probleem met de gekozen ophaaltijd, of null.
     function outboundProblem() {
+      if (spoedActive()) return null;
       if (outboundTooSoon()) return tooSoonMessage();
       if (nightBlocked(getEffectiveDateTime())) return nightBlockMessage();
       return null;
@@ -3024,7 +3378,9 @@
       if (stopoverEnabled() && !state.stopOpen) container.appendChild(renderStopToggle("outbound"));
       container.appendChild(serviceAreaWarning);
 
-      const dateWrapper = el("div", { class: "wnt-field" });
+      refreshSpoedOffered();
+      if (spoedActive()) container.appendChild(renderSpoedPanel());
+      const dateWrapper = el("div", { class: "wnt-field", hidden: spoedActive() ? "" : undefined });
       dateWrapper.appendChild(el("label", { text: t("Ophaaldatum en -tijd", "Pickup date and time") }));
       dateWrapper.appendChild(
         renderDateTimePicker({
@@ -3094,7 +3450,10 @@
           ])
         );
       }
-      container.appendChild(dateWrapper);
+      if (!spoedActive()) {
+        container.appendChild(dateWrapper);
+        if (state.spoed.offered) container.appendChild(renderSpoedEntry());
+      }
 
       // 6 oktober 2026 (Hans): het Vluchtnummer-veld staat bewust NA de
       // datum/tijd-keuze (de opzoeking gebruikt de ophaaldatum).
@@ -3264,7 +3623,7 @@
         if (returnFlightErrorNode) returnFlightBox.appendChild(returnFlightErrorNode);
         returnBox.appendChild(returnFlightBox);
       }
-      container.appendChild(returnBox);
+      if (!spoedActive()) container.appendChild(returnBox);
 
       const passengersRow = el("div", { class: "wnt-row wnt-passengers-row" });
       passengersRow.appendChild(renderStepperField(t("Aantal volwassenen", "Number of adults"), state.passengerCount, 1, 8, (v) => (state.passengerCount = v)));
@@ -3472,6 +3831,11 @@
               }
             }
             if (!showFieldErrors(errors)) return;
+            // Spoedrit: pas verder als er nu een taxi in de buurt is (bij twijfel nee).
+            if (spoedActive() && state.spoed.check !== "ok") {
+              if (state.spoed.check !== "busy" && state.spoed.check !== "nee") runSpoedCheck();
+              return;
+            }
             state.fieldErrors = {};
             if (state.hasBaggage === false) {
               // Geen bagage-stap nodig. Extra zekerheid (naast de reset in
@@ -3930,7 +4294,12 @@
         rows.push([t("Terugrit", "Return trip"), formatDateTime(state.returnDateTime)]);
         if (returnStopActive()) rows.push([t("Tussenstop terugrit", "Return stopover"), state.returnStop.text.trim()]);
       } else {
-        rows.push([t("Wanneer", "When"), formatDateTime(getEffectiveDateTime())]);
+        rows.push([
+          t("Wanneer", "When"),
+          state.spoed.mode === "asap"
+            ? t("Zo snel mogelijk (u ziet de ophaaltijd voordat u betaalt)", "As soon as possible (you will see the pickup time before you pay)")
+            : formatDateTime(getEffectiveDateTime()),
+        ]);
       }
       rows.push([t("Reizigers", "Travellers"), describePassengers()]);
       rows.push([t("Bagage", "Luggage"), state.hasBaggage === false ? t("Geen bagage", "No luggage") : describeBaggageForSummary()]);
@@ -4168,7 +4537,7 @@
         baggageWarnings.forEach((w) => container.appendChild(el("p", { class: "wnt-hint", text: tm(w) })));
       }
 
-      container.appendChild(renderDiscountBox());
+      if (!spoedActive()) container.appendChild(renderDiscountBox());
 
       ["outbound", "return"].forEach((leg) => {
         const tipNode = renderStopTip(leg);
@@ -4475,6 +4844,8 @@
           class: "wnt-button wnt-button-primary",
           text: state.submitting
             ? t("Bezig…", "Please wait…")
+            : spoedActive()
+              ? t("Zoek een chauffeur", "Find a driver")
             : onlinePayment.enabled && !freeRide
               ? totalToPay !== null
                 ? t(`Bevestig en betaal ${euro(totalToPay)}`, `Confirm and pay ${euro(totalToPay)}`)
@@ -4492,7 +4863,8 @@
             else if (p.phoneNumber.replace(/\D/g, "").length < 6) errors.push(["phoneNumber", t("Dit telefoonnummer lijkt te kort. Controleer het nummer.", "This phone number seems too short. Please check the number.")]);
             if (!state.termsAccepted) errors.push(["terms", t("Vink aan dat u akkoord gaat met de algemene voorwaarden en het privacy statement om te kunnen boeken.", "Please tick that you agree to the terms and conditions and the privacy statement in order to book.")]);
             if (!showFieldErrors(errors)) return;
-            submitBooking();
+            if (spoedActive()) startSpoed();
+            else submitBooking();
           },
         })
       );
@@ -4891,7 +5263,7 @@
           ? state.payment && state.payment.view && state.payment.view.status === "completed"
             ? "success"
             : "details"
-          : state.step === "redirecting"
+          : state.step === "redirecting" || state.step === "spoed"
             ? "details"
             : state.step;
       // Testomgeving (29 oktober 2026): de backend meldt testEnvironment in /api/config.
@@ -4923,6 +5295,7 @@
       else if (state.step === "success") wrapper.appendChild(renderSuccessStep());
       else if (state.step === "redirecting") wrapper.appendChild(renderRedirectStep());
       else if (state.step === "payment") wrapper.appendChild(renderPaymentStep());
+      else if (state.step === "spoed") wrapper.appendChild(renderSpoedStep());
 
       root.appendChild(wrapper);
 

@@ -2044,6 +2044,7 @@
         returnTrip: spoedActive() ? undefined : returnTripBody(false),
         // Spoedrit online: prijs zonder spoedtoeslag, binnen 2 uur toegestaan.
         spoed: spoedActive() ? true : undefined,
+        spoedAsap: spoedActive() && state.spoed.mode === "asap" ? true : undefined,
         sessionId: state.sessionId,
         // 18 november 2026: de bron (data-origin) ook bij prijsaanvragen, voor de statistieken in /admin.
         origin: bookingOrigin || undefined,
